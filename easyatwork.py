@@ -11,7 +11,7 @@ except ImportError:
 import time
 import json
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 import undetected_chromedriver as uc
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -26,6 +26,8 @@ load_dotenv()
 # --- CONFIGURATION SÉCURISÉE ---
 EASY_URL = "https://app.easyatwork.com/login"
 EASY_LIST_URL = "https://app.easyatwork.com/scheduling/my/list"
+EVENT_TITLE = "Travail McDonald's"
+EVENT_LOCATION = "McDonald's Cheseaux"
 
 # Récupération de l'adresse mail et du mot de passe (mail de la personne à qui on partage) depuis le fichier .env
 EASY_USER = os.getenv("EASY_USER")
@@ -43,8 +45,8 @@ HISTORY_FILE = "historique_shifts.json"
 
 
 def save_history(history_set):
-    with open(HISTORY_FILE, "w") as f:
-        json.dump(list(history_set), f)
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(list(history_set), f, ensure_ascii=False, indent=2)
 
 
 def load_and_clean_history():
@@ -52,10 +54,10 @@ def load_and_clean_history():
         return set()
 
     try:
-        with open(HISTORY_FILE, "r") as f:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
             history_set = set(data)
-    except:
+    except Exception:
         return set()
 
     now_str = datetime.now().strftime("%Y%m%dT%H%M%S")
@@ -64,44 +66,46 @@ def load_and_clean_history():
 
     for uid in history_set:
         try:
-            parts = uid.split('_')
+            parts = uid.split("_")
             end_iso = parts[1]
             if end_iso > now_str:
                 cleaned_set.add(uid)
             else:
                 modified = True
-        except:
+        except Exception:
             modified = True
 
     if modified:
         save_history(cleaned_set)
-        print(f"🧹 Historique nettoyé : dates passées supprimées.")
+        print("🧹 Historique nettoyé : dates passées supprimées.")
 
     return cleaned_set
 
-# Pour google calendar
-def convert_to_iso(date_text, time_text):
+
+def parse_shift_datetime(date_text, time_text):
     months = {
-        "janv.": "01", "févr.": "02", "mars": "03", "avr.": "04",
-        "mai": "05", "juin": "06", "juil.": "07", "août": "08",
-        "sept.": "09", "oct.": "10", "nov.": "11", "déc.": "12",
-        "janvier": "01", "février": "02", "mars": "03", "avril": "04",
-        "mai": "05", "juin": "06", "juillet": "07", "aout": "08", "août": "08",
-        "septembre": "09", "octobre": "10", "novembre": "11", "décembre": "12"
+        "janv.": 1, "févr.": 2, "mars": 3, "avr.": 4,
+        "mai": 5, "juin": 6, "juil.": 7, "août": 8,
+        "sept.": 9, "oct.": 10, "nov.": 11, "déc.": 12,
+        "janvier": 1, "février": 2, "fevrier": 2, "avril": 4,
+        "juillet": 7, "aout": 8, "septembre": 9,
+        "octobre": 10, "novembre": 11, "décembre": 12, "decembre": 12
     }
 
     try:
-        parts = date_text.strip().split(' ')
-        day = parts[0].zfill(2)
-        month_str = parts[1].lower()
-        year = parts[2]
-        month = months.get(month_str, "01")
-        clean_time = time_text.replace(':', '') + "00"
-        return f"{year}{month}{day}T{clean_time}"
+        parts = date_text.strip().split()
+        day = int(parts[0])
+        month = months.get(parts[1].lower())
+        year = int(parts[2])
+        if not month:
+            return None
+
+        hour_str, minute_str = time_text.strip().split(":")
+        return datetime(year, month, day, int(hour_str), int(minute_str))
     except Exception:
         return None
 
-# Parce que chrome detecte les scripts
+
 def get_stealth_driver():
     print("🚀 Lancement du navigateur...")
     current_folder = os.path.dirname(os.path.abspath(__file__))
@@ -123,6 +127,7 @@ def get_stealth_driver():
 
 def scrape_shifts(driver):
     shifts = []
+    now = datetime.now()
     print(f"--- 1. Connexion ({EASY_USER}) ---")
     driver.get(EASY_URL)
     time.sleep(3)
@@ -132,7 +137,7 @@ def scrape_shifts(driver):
         if popup_btns:
             popup_btns[0].click()
             time.sleep(1)
-    except:
+    except Exception:
         pass
 
     try:
@@ -170,84 +175,211 @@ def scrape_shifts(driver):
                 start_txt = cells[5].get_attribute("textContent").strip()
                 end_txt = cells[6].get_attribute("textContent").strip()
 
-                if "202" in date_txt and ":" in start_txt:
-                    iso_start = convert_to_iso(date_txt, start_txt)
-                    iso_end = convert_to_iso(date_txt, end_txt)
-                    if iso_start and iso_end:
+                if "202" in date_txt and ":" in start_txt and ":" in end_txt:
+                    start_dt = parse_shift_datetime(date_txt, start_txt)
+                    end_dt = parse_shift_datetime(date_txt, end_txt)
+
+                    if start_dt and end_dt:
+                        # Gestion des horaires qui finissent après minuit
+                        if end_dt <= start_dt:
+                            end_dt += timedelta(days=1)
+
+                        # On ignore les horaires déjà passés
+                        if end_dt <= now:
+                            continue
+
                         shifts.append({
-                            "title": "Travail McDonald's",
-                            "start": iso_start,
-                            "end": iso_end,
-                            "raw": f"{date_txt}"
+                            "title": EVENT_TITLE,
+                            "start": start_dt.strftime("%Y%m%dT%H%M%S"),
+                            "end": end_dt.strftime("%Y%m%dT%H%M%S"),
+                            "start_dt": start_dt,
+                            "end_dt": end_dt,
+                            "raw": f"{date_txt} ({start_txt} - {end_txt})"
                         })
-                        print(f"✅ Trouvé : {date_txt}")
+                        print(f"✅ Trouvé : {date_txt} ({start_txt} - {end_txt})")
     except Exception as e:
         print(f"Erreur lecture tableau : {e}")
 
     return shifts
 
 
-def add_to_google_calendar(driver, shifts):
+def build_time_variants(dt):
+    """Génère les formats d'heure possibles dans Google Agenda (FR 24h et EN 12h)."""
+    h24 = dt.hour
+    m = dt.minute
+    variants = {
+        f"{h24:02d}:{m:02d}",
+        f"{h24}:{m:02d}",
+        f"{h24:02d}h{m:02d}",
+        f"{h24}h{m:02d}",
+    }
+    if m == 0:
+        variants.add(f"{h24:02d}h")
+        variants.add(f"{h24}h")
+
+    # Format 12h au cas où Google Agenda est en anglais
+    suffix = "am" if h24 < 12 else "pm"
+    h12 = h24 % 12 or 12
+    variants.add(f"{h12}:{m:02d}{suffix}")
+    variants.add(f"{h12}:{m:02d} {suffix}")
+    if m == 0:
+        variants.add(f"{h12}{suffix}")
+        variants.add(f"{h12} {suffix}")
+
+    return variants
+
+
+def is_shift_in_google_calendar(driver, shift):
+    """Ouvre la vue jour de Google Agenda et vérifie si l'événement est réellement présent."""
+    dt = shift["start_dt"]
+    day_url = f"https://calendar.google.com/calendar/r/day/{dt.year}/{dt.month}/{dt.day}"
+    driver.get(day_url)
+
+    try:
+        WebDriverWait(driver, 15).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "[role='main']"))
+        )
+        # Laisse le temps aux événements de la journée de s'afficher
+        time.sleep(2.5)
+
+        title_lower = shift["title"].lower()
+        time_variants = build_time_variants(dt)
+
+        # Récupère les blocs d'événements affichés dans la grille du jour
+        elements = driver.find_elements(
+            By.CSS_SELECTOR,
+            "[role='main'] [data-eventchip], [role='main'] [role='button']"
+        )
+
+        for el in elements:
+            text_content = (el.get_attribute("textContent") or "").lower()
+            aria_label = (el.get_attribute("aria-label") or "").lower()
+            combined = f"{text_content} {aria_label}"
+
+            if title_lower in combined:
+                if any(t in combined for t in time_variants):
+                    return True
+
+        return False
+    except Exception as e:
+        print(f"⚠️ Erreur lors de la vérification de l'agenda pour {shift['raw']} : {e}")
+        return False
+
+
+def create_shift_in_google_calendar(driver, shift):
+    """Crée l'événement via le formulaire Google Agenda et clique explicitement sur Enregistrer."""
+    dates = f"{shift['start']}/{shift['end']}"
+    text = urllib.parse.quote(shift["title"])
+    location = urllib.parse.quote(EVENT_LOCATION)
+
+    base_link = (
+        f"https://calendar.google.com/calendar/render"
+        f"?action=TEMPLATE&text={text}&dates={dates}&location={location}"
+    )
+
+    if CONTACT_EMAIL and "@" in CONTACT_EMAIL:
+        base_link += f"&add={urllib.parse.quote(CONTACT_EMAIL)}"
+
+    driver.get(base_link)
+
+    WebDriverWait(driver, 15).until(EC.title_contains("Google"))
+    time.sleep(2.5)
+
+    # 1. Clic explicite sur le bouton Enregistrer / Save (plus fiable que Ctrl+S seul)
+    saved = False
+    save_xpaths = [
+        "//button[.//span[normalize-space()='Enregistrer' or normalize-space()='Save']]",
+        "//button[@aria-label='Enregistrer' or @aria-label='Save']",
+        "//div[@role='button'][.//span[normalize-space()='Enregistrer' or normalize-space()='Save']]",
+    ]
+
+    for xpath in save_xpaths:
+        btns = driver.find_elements(By.XPATH, xpath)
+        if btns:
+            try:
+                btns[0].click()
+                saved = True
+                break
+            except Exception:
+                pass
+
+    # Secours si le bouton n'a pas été trouvé
+    if not saved:
+        ActionChains(driver).key_down(Keys.CONTROL).send_keys("s").key_up(Keys.CONTROL).perform()
+
+    time.sleep(1.5)
+
+    # 2. Validation de la pop-up d'invitation si CONTACT_EMAIL est renseigné
+    try:
+        send_btns = driver.find_elements(
+            By.XPATH,
+            "//button[.//span[normalize-space()='Envoyer' or normalize-space()='Send']] "
+            "| //span[normalize-space()='Envoyer' or normalize-space()='Send']"
+        )
+        if send_btns:
+            send_btns[-1].click()
+            time.sleep(1.5)
+    except Exception:
+        pass
+
+    # Attendre que Google Agenda quitte la page d'édition
+    try:
+        WebDriverWait(driver, 8).until(lambda d: "eventedit" not in d.current_url)
+    except Exception:
+        time.sleep(2)
+
+
+def sync_with_google_calendar(driver, shifts):
     history = load_and_clean_history()
 
-    new_shifts = []
-    for s in shifts:
-        unique_id = f"{s['start']}_{s['end']}_{s['title']}"
-        if unique_id in history:
-            print(f"⚠️ Déjà traité (ignoré) : {s['raw']}")
-        else:
-            new_shifts.append(s)
-
-    if not new_shifts:
-        print("\n🎉 Tout est déjà à jour ! Aucun nouvel horaire à ajouter.")
-        return
-
-    print(f"\n--- 2. Ajout Google Agenda ({len(new_shifts)} nouveaux) ---")
+    print("\n--- 2. Connexion et vérification dans Google Agenda ---")
     driver.get("https://calendar.google.com/")
     time.sleep(3)
-    # Normalement une seule fois
-    if "signin" in driver.current_url or "ServiceLogin" in driver.current_url:
-        print("\n⚠️  CONNEXION REQUISE À GOOGLE")
+
+    if "signin" in driver.current_url or "ServiceLogin" in driver.current_url or "accounts.google.com" in driver.current_url:
+        print("\n⚠️  CONNEXION REQUISE À GOOGLE (connecte-toi dans la fenêtre Chrome)")
         while "calendar.google.com" not in driver.current_url:
             time.sleep(2)
         time.sleep(3)
 
-    for shift in new_shifts:
-        dates = f"{shift['start']}/{shift['end']}"
-        text = urllib.parse.quote(shift['title'])
-        location = urllib.parse.quote("McDonald's Cheseaux")
+    missing_shifts = []
 
-        base_link = f"https://calendar.google.com/calendar/render?action=TEMPLATE&text={text}&dates={dates}&location={location}"
+    # Vérification systématique dans Google Agenda (pas seulement dans le fichier JSON)
+    for shift in shifts:
+        unique_id = f"{shift['start']}_{shift['end']}_{shift['title']}"
+        print(f"🔎 Vérification dans l'agenda : {shift['raw']}...")
 
-        # On utilise ici la variable récupérée du .env
-        if CONTACT_EMAIL and "@" in CONTACT_EMAIL:
-            base_link += f"&add={CONTACT_EMAIL}"
+        if is_shift_in_google_calendar(driver, shift):
+            print(f"   ✅ Déjà présent dans Google Agenda.")
+            if unique_id not in history:
+                history.add(unique_id)
+                save_history(history)
+        else:
+            if unique_id in history:
+                print(f"   ⚠️ Était marqué comme enregistré dans l'historique mais ABSENT de Google Agenda ! Ré-ajout prévu.")
+                history.discard(unique_id)
+                save_history(history)
+            else:
+                print(f"   ➕ Absent de Google Agenda -> à ajouter.")
+            missing_shifts.append(shift)
 
-        driver.get(base_link)
+    if not missing_shifts:
+        print("\n🎉 Tout est bien présent dans Google Agenda ! Aucun horaire manquant.")
+        return
 
+    print(f"\n--- 3. Ajout dans Google Agenda ({len(missing_shifts)} manquant(s)) ---")
+    for shift in missing_shifts:
+        unique_id = f"{shift['start']}_{shift['end']}_{shift['title']}"
         try:
-            WebDriverWait(driver, 15).until(EC.title_contains("Google"))
-            time.sleep(2)
+            create_shift_in_google_calendar(driver, shift)
 
-            ActionChains(driver).key_down(Keys.CONTROL).send_keys('s').key_up(Keys.CONTROL).perform()
-            time.sleep(1)
-
-            try:
-                send_btn = driver.find_elements(By.XPATH,
-                                                "//span[contains(text(), 'Envoyer')] | //span[contains(text(), 'Send')]")
-                if len(send_btn) > 0:
-                    send_btn[-1].click()
-                    time.sleep(1)
-            except:
-                pass
-
-            print(f"📅 Ajouté : {shift['raw']}")
-
-            unique_id = f"{shift['start']}_{shift['end']}_{shift['title']}"
-            history.add(unique_id)
-            save_history(history)
-
-            time.sleep(1.5)
+            # Contrôle final : on vérifie que l'événement est bien apparu dans l'agenda
+            if is_shift_in_google_calendar(driver, shift):
+                print(f"📅 Ajout confirmé dans Google Agenda : {shift['raw']}")
+                history.add(unique_id)
+                save_history(history)
+            else:
+                print(f"❌ ATTENTION : {shift['raw']} n'a pas été détecté après sauvegarde (non ajouté à l'historique).")
 
         except Exception as e:
             print(f"❌ Erreur sur {shift['raw']} : {e}")
@@ -259,9 +391,9 @@ def main():
         driver = get_stealth_driver()
         shifts = scrape_shifts(driver)
         if shifts:
-            add_to_google_calendar(driver, shifts)
+            sync_with_google_calendar(driver, shifts)
         else:
-            print("Aucun horaire trouvé.")
+            print("Aucun horaire à venir trouvé.")
     finally:
         if driver:
             print("Fermeture dans 5 secondes...")
